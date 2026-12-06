@@ -11,6 +11,14 @@ on:
         description: "Underlying crypto assets"
         required: false
         default: "BTC,ETH"
+      shift_name:
+        description: "Shift identifier (e.g., 05:30_IST, 11:30_IST, 17:00_IST, 23:30_IST, smoke_test, manual)"
+        required: false
+        default: "manual"
+
+concurrency:
+  group: cosmic-option-chain-shift
+  cancel-in-progress: false
 
 jobs:
   collect-cosmic-options:
@@ -31,10 +39,14 @@ jobs:
         run: uv sync
 
       - name: Run Cosmic Option Chain Collector
+        env:
+          SHIFT_NAME: ${{ github.event.inputs.shift_name || inputs.shift_name || 'manual' }}
         run: |
+          echo "[+] Starting Cosmic Option Chain Collector | shift='$SHIFT_NAME' | duration=${{ inputs.duration_minutes }}m"
           uv run python fetch_option_chain.py \
             --underlying "${{ inputs.underlying }}" \
-            --duration-minutes "${{ inputs.duration_minutes }}"
+            --duration-minutes "${{ inputs.duration_minutes }}" \
+            --shift-label "$SHIFT_NAME"
 
       - name: Install Rclone
         if: always()
@@ -80,7 +92,8 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
           PARQUET_FILE=$(ls -t exports/*.parquet 2>/dev/null | head -n 1 || echo "")
+          SHIFT_INFO="${{ inputs.duration_minutes }} min [${{ github.event.inputs.shift_name || inputs.shift_name || 'manual' }}]"
           uv run python scripts/notify_telegram.py \
             --parquet-file "$PARQUET_FILE" \
-            --duration "${{ inputs.duration_minutes }} min" \
+            --duration "$SHIFT_INFO" \
             --drive-status "${{ env.DRIVE_STATUS || 'Upload Skipped / Incomplete' }}"

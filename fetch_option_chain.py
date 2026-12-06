@@ -8,6 +8,7 @@ import argparse
 import csv
 import json
 import os
+import re
 import time
 import urllib.error
 import urllib.request
@@ -572,6 +573,19 @@ def parse_stop_at(stop_at_str: str | None) -> datetime | None:
     return None
 
 
+def build_export_parquet_path(
+    export_dir: Path,
+    ist_str: str,
+    shift_label: str | None = None,
+) -> Path:
+    """Build a collision-safe Parquet export path, preserving default naming when shift_label is omitted."""
+    if shift_label:
+        safe_label = re.sub(r"[^A-Za-z0-9_-]+", "", shift_label.replace(":", ""))
+        if safe_label:
+            return export_dir / f"cosmic_{safe_label}_{ist_str}.parquet"
+    return export_dir / f"cosmic_evening_{ist_str}.parquet"
+
+
 def start_option_chain_daemon(
     interval: float = 5.0,
     max_cycles: int | None = None,
@@ -585,6 +599,7 @@ def start_option_chain_daemon(
     workers: int = 12,
     save_csv: bool = True,
     save_json: bool = True,
+    shift_label: str | None = None,
 ):
     underlyings_list = (
         tuple(u.strip().upper() for u in underlying.split(",") if u.strip())
@@ -688,7 +703,11 @@ def start_option_chain_daemon(
                 ist_str = datetime.now(ist_tz).strftime("%Y%m%d_%H%M_IST")
                 export_dir = BASE_DIR / "exports"
                 export_dir.mkdir(parents=True, exist_ok=True)
-                target_parquet_path = export_dir / f"cosmic_evening_{ist_str}.parquet"
+                target_parquet_path = build_export_parquet_path(
+                    export_dir=export_dir,
+                    ist_str=ist_str,
+                    shift_label=shift_label,
+                )
             else:
                 target_parquet_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -784,6 +803,12 @@ def parse_args():
         action="store_true",
         help="Disable overwriting latest L2 JSON snapshot",
     )
+    parser.add_argument(
+        "--shift-label",
+        type=str,
+        default=None,
+        help="Optional shift label for Parquet export naming (e.g. 05:30_IST)",
+    )
     return parser.parse_args()
 
 
@@ -804,4 +829,5 @@ if __name__ == "__main__":
         workers=args.workers,
         save_csv=not args.no_csv,
         save_json=not args.no_json,
+        shift_label=args.shift_label,
     )
