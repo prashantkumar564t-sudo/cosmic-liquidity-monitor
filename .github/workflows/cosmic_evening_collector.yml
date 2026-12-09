@@ -38,6 +38,23 @@ jobs:
       - name: Set up Python Environment
         run: uv sync
 
+      - name: Pre-Flight Cosmic API Health Check
+        run: |
+          uv run python -c "
+          import sys, urllib.error, urllib.request
+          url = 'https://cosmic.trade/api/v1/options/chain?underlying=BTC'
+          req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0', 'Origin': 'https://cosmic.trade'})
+          try:
+              with urllib.request.urlopen(req, timeout=10) as resp:
+                  print(f'[+] Cosmic API reachable: HTTP {resp.status}')
+          except urllib.error.HTTPError as e:
+              print(f'[!] Pre-flight abort: Cosmic API returned HTTP {e.code} ({e.reason})')
+              sys.exit(2)
+          except Exception as e:
+              print(f'[!] Pre-flight abort: Cosmic API unreachable ({e})')
+              sys.exit(2)
+          "
+
       - name: Run Cosmic Option Chain Collector
         env:
           SHIFT_NAME: ${{ github.event.inputs.shift_name || inputs.shift_name || 'manual' }}
@@ -46,22 +63,43 @@ jobs:
           uv run python fetch_option_chain.py \
             --underlying "${{ inputs.underlying }}" \
             --duration-minutes "${{ inputs.duration_minutes }}" \
-            --shift-label "$SHIFT_NAME"
+            --shift-label "$SHIFT_NAME" \
+            --max-consecutive-failures 10
+
+      - name: Pre-Upload Parquet Verification
+        if: success()
+        run: |
+          uv run python -c "
+          import glob, os, sys
+          import duckdb
+          files = sorted(glob.glob('./exports/*.parquet'))
+          if not files:
+              print('[!] Pre-upload check failed: no Parquet files found in ./exports/')
+              sys.exit(1)
+          con = duckdb.connect()
+          for f in files:
+              size = os.path.getsize(f)
+              rows = con.execute(f\"SELECT COUNT(*) FROM read_parquet('{f}')\").fetchone()[0]
+              print(f'[+] Verified {f}: size={size} bytes, rows={rows}')
+              if size <= 1024 or rows <= 0:
+                  print(f'[!] Pre-upload check failed for {f}: size={size} <= 1024 or rows={rows} <= 0')
+                  sys.exit(1)
+          "
 
       - name: Install Rclone
-        if: always()
+        if: success()
         run: |
           sudo apt-get update && sudo apt-get install -y rclone
 
       - name: Configure Rclone
-        if: always()
+        if: success()
         run: |
           mkdir -p ~/.config/rclone
           echo "${{ secrets.RCLONE_CONFIG_B64 }}" | base64 -d > ~/.config/rclone/rclone.conf
           chmod 600 ~/.config/rclone/rclone.conf
 
       - name: Upload Parquet to Google Drive
-        if: always()
+        if: success()
         id: upload
         run: |
           if [ -d "./exports" ] && [ "$(ls -A ./exports/*.parquet 2>/dev/null)" ]; then
@@ -72,7 +110,7 @@ jobs:
           fi
 
       - name: Verify Google Drive Upload (Integrity Check)
-        if: always()
+        if: success()
         id: drive_check
         run: |
           if [ -d "./exports" ] && [ "$(ls -A ./exports/*.parquet 2>/dev/null)" ]; then

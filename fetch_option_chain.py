@@ -9,6 +9,7 @@ import csv
 import json
 import os
 import re
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -209,6 +210,9 @@ class DuckDBClient:
         self.execute(f"COPY option_chain_snapshots TO '{out_str}' (FORMAT PARQUET, COMPRESSION ZSTD);")
         file_size = output_path.stat().st_size if output_path.exists() else 0
         total_rows = self.get_total_rows()
+        if total_rows == 0:
+            output_path.unlink(missing_ok=True)
+            raise ValueError("Refusing to export empty Parquet: option_chain_snapshots has 0 rows.")
         return total_rows, file_size
 
     def close(self):
@@ -233,6 +237,8 @@ def http_get_json(url: str, timeout: float = 6.0, retries: int = 2) -> dict | li
             if e.code == 429 and attempt < retries:
                 time.sleep(0.3 * (attempt + 1))
                 continue
+            if e.code in (403, 404, 410):
+                print(f"[!] HTTP {e.code} ({e.reason}) fetching {url}")
             return None
         except (urllib.error.URLError, TimeoutError, json.JSONDecodeError):
             if attempt < retries:
@@ -600,6 +606,7 @@ def start_option_chain_daemon(
     save_csv: bool = True,
     save_json: bool = True,
     shift_label: str | None = None,
+    max_consecutive_failures: int = 10,
 ):
     underlyings_list = (
         tuple(u.strip().upper() for u in underlying.split(",") if u.strip())
@@ -631,6 +638,9 @@ def start_option_chain_daemon(
     conn = DuckDBClient(db_path)
     cycle = 1
     total_inserted = 0
+    total_rows = 0
+    consecutive_empty_cycles = 0
+    aborted_on_failures = False
     start_epoch = time.time()
     end_epoch = start_epoch + duration_seconds if duration_seconds else None
 
@@ -651,6 +661,7 @@ def start_option_chain_daemon(
             now_str = datetime.now(timezone.utc).strftime("%H:%M:%S")
 
             cycle_reports = []
+            cycle_inserted = 0
             for und in underlyings_list:
                 count, expiry, duration, atm_info = run_collection_cycle(
                     conn=conn,
@@ -661,6 +672,7 @@ def start_option_chain_daemon(
                     save_csv=save_csv,
                     save_json=save_json,
                 )
+                cycle_inserted += count
                 total_inserted += count
                 if count > 0:
                     cycle_reports.append(f"{und}: {count} contracts (Exp: {expiry}, {atm_info})")
@@ -670,6 +682,18 @@ def start_option_chain_daemon(
             db_total = conn.get_total_rows()
             report_line = " | ".join(cycle_reports)
             print(f"[Cycle {cycle:04d} | {now_str} UTC] {report_line} | DB Rows: {db_total:,}")
+
+            if cycle_inserted == 0:
+                consecutive_empty_cycles += 1
+                if max_consecutive_failures > 0 and consecutive_empty_cycles >= max_consecutive_failures:
+                    print(
+                        f"\n[!] Aborting daemon: {consecutive_empty_cycles} consecutive failed/empty cycles "
+                        "(API unreachable or returning 0 contracts)."
+                    )
+                    aborted_on_failures = True
+                    break
+            else:
+                consecutive_empty_cycles = 0
 
             if max_cycles and cycle >= max_cycles:
                 print(f"\n[+] Completed requested {max_cycles} cycles.")
@@ -683,6 +707,7 @@ def start_option_chain_daemon(
     except KeyboardInterrupt:
         print("\n[!] Daemon stopped by user (Ctrl+C).")
     finally:
+        total_rows = conn.get_total_rows()
         # Check if Parquet export should run
         # Triggered if export_parquet is passed OR if timed run (duration_seconds > 0)
         should_export = False
@@ -698,33 +723,41 @@ def start_option_chain_daemon(
             should_export = True
 
         if should_export:
-            if target_parquet_path is None:
-                ist_tz = timezone(timedelta(hours=5, minutes=30))
-                ist_str = datetime.now(ist_tz).strftime("%Y%m%d_%H%M_IST")
-                export_dir = BASE_DIR / "exports"
-                export_dir.mkdir(parents=True, exist_ok=True)
-                target_parquet_path = build_export_parquet_path(
-                    export_dir=export_dir,
-                    ist_str=ist_str,
-                    shift_label=shift_label,
-                )
+            if total_rows == 0:
+                print("[!] Skipping Parquet export: 0 rows collected (preventing empty Parquet file).")
             else:
-                target_parquet_path.parent.mkdir(parents=True, exist_ok=True)
+                if target_parquet_path is None:
+                    ist_tz = timezone(timedelta(hours=5, minutes=30))
+                    ist_str = datetime.now(ist_tz).strftime("%Y%m%d_%H%M_IST")
+                    export_dir = BASE_DIR / "exports"
+                    export_dir.mkdir(parents=True, exist_ok=True)
+                    target_parquet_path = build_export_parquet_path(
+                        export_dir=export_dir,
+                        ist_str=ist_str,
+                        shift_label=shift_label,
+                    )
+                else:
+                    target_parquet_path.parent.mkdir(parents=True, exist_ok=True)
 
-            try:
-                rows, fsize = conn.export_parquet(target_parquet_path)
-                fsize_mb = fsize / (1024 * 1024)
-                print(f"\n{'=' * 85}")
-                print("[+] Parquet Export Generated (DuckDB ZSTD Compressed):")
-                print(f"    Path: {target_parquet_path}")
-                print(f"    Total Rows: {rows:,}")
-                print(f"    File Size: {fsize_mb:.2f} MB ({fsize:,} bytes)")
-                print(f"{'=' * 85}\n")
-            except Exception as e:
-                print(f"[!] Error exporting Parquet: {e}")
+                try:
+                    rows, fsize = conn.export_parquet(target_parquet_path)
+                    fsize_mb = fsize / (1024 * 1024)
+                    print(f"\n{'=' * 85}")
+                    print("[+] Parquet Export Generated (DuckDB ZSTD Compressed):")
+                    print(f"    Path: {target_parquet_path}")
+                    print(f"    Total Rows: {rows:,}")
+                    print(f"    File Size: {fsize_mb:.2f} MB ({fsize:,} bytes)")
+                    print(f"{'=' * 85}\n")
+                except Exception as e:
+                    print(f"[!] Error exporting Parquet: {e}")
 
         conn.close()
         print(f"[+] DuckDB connection safely closed. Total records inserted this session: {total_inserted:,}\n")
+
+    if aborted_on_failures:
+        sys.exit(2)
+    if total_rows == 0:
+        sys.exit(1)
 
 
 def parse_args():
@@ -809,6 +842,12 @@ def parse_args():
         default=None,
         help="Optional shift label for Parquet export naming (e.g. 05:30_IST)",
     )
+    parser.add_argument(
+        "--max-consecutive-failures",
+        type=int,
+        default=10,
+        help="Abort with exit code 2 after N consecutive failed/empty cycles (default: 10)",
+    )
     return parser.parse_args()
 
 
@@ -830,4 +869,5 @@ if __name__ == "__main__":
         save_csv=not args.no_csv,
         save_json=not args.no_json,
         shift_label=args.shift_label,
+        max_consecutive_failures=args.max_consecutive_failures,
     )
