@@ -607,6 +607,7 @@ def start_option_chain_daemon(
     save_json: bool = True,
     shift_label: str | None = None,
     max_consecutive_failures: int = 10,
+    transport: str = "rest",
 ):
     underlyings_list = (
         tuple(u.strip().upper() for u in underlying.split(",") if u.strip())
@@ -627,13 +628,78 @@ def start_option_chain_daemon(
         stop_info = f"MAX {max_cycles} CYCLES"
 
     print(f"\n{'=' * 85}")
-    print("[*] Cosmic Trade Live Option Chain & DuckDB Ingestion Daemon")
+    print(f"[*] Cosmic Trade Live Option Chain & DuckDB Ingestion Daemon ({transport.upper()})")
     print(
         f"[*] Underlyings: {', '.join(underlyings_list)} | Interval: {interval:.1f}s | Target Expiry: {target_expiry or 'AUTO-ROLL'}"
     )
     print(f"[*] Schedule: {stop_info} | DuckDB Target: {db_path}")
     print(f"[*] Started at: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')}")
     print(f"{'=' * 85}\n")
+
+    if transport.lower() == "ws":
+        import asyncio
+
+        from src.cosmic_ws_adapter import run_ws_collector
+
+        ws_duration = duration_seconds if (duration_seconds and duration_seconds > 0) else (
+            (max_cycles * max(interval, 1.0)) if max_cycles else 300.0
+        )
+        should_export = False
+        target_parquet_path: Path | None = None
+        if export_parquet and export_parquet.lower() not in ("none", "false", "0"):
+            should_export = True
+            if export_parquet.lower() != "auto":
+                target_parquet_path = Path(export_parquet)
+        elif (duration_seconds and duration_seconds > 0) and (
+            export_parquet is None or export_parquet.lower() != "none"
+        ):
+            should_export = True
+
+        if should_export and target_parquet_path is None:
+            ist_tz = timezone(timedelta(hours=5, minutes=30))
+            ist_str = datetime.now(ist_tz).strftime("%Y%m%d_%H%M_IST")
+            export_dir = BASE_DIR / "exports"
+            export_dir.mkdir(parents=True, exist_ok=True)
+            target_parquet_path = build_export_parquet_path(
+                export_dir=export_dir,
+                ist_str=ist_str,
+                shift_label=shift_label,
+            )
+
+        res = asyncio.run(
+            run_ws_collector(
+                db_path=db_path,
+                underlyings=list(underlyings_list),
+                duration_seconds=ws_duration,
+                flush_interval=max(interval, 2.0),
+                export_parquet_path=None,  # Export below only if total_inserted > 0
+            )
+        )
+        total_inserted = int(res.get("total_inserted", 0))
+        if should_export:
+            if total_inserted == 0:
+                print("[!] Skipping Parquet export: 0 rows collected (preventing empty Parquet file).")
+            else:
+                conn_exp = DuckDBClient(db_path)
+                try:
+                    rows, fsize = conn_exp.export_parquet(target_parquet_path)
+                    fsize_mb = fsize / (1024 * 1024)
+                    print(f"\n{'=' * 85}")
+                    print("[+] Parquet Export Generated (DuckDB ZSTD Compressed):")
+                    print(f"    Path: {target_parquet_path}")
+                    print(f"    Total Rows: {rows:,}")
+                    print(f"    File Size: {fsize_mb:.2f} MB ({fsize:,} bytes)")
+                    print(f"{'=' * 85}\n")
+                finally:
+                    conn_exp.close()
+
+        print(
+            f"[+] WS Collection Finished | Channels: {len(res.get('active_channels', []))} | "
+            f"Rows: {total_inserted:,} | Gaps: {res.get('gaps_detected', 0)}"
+        )
+        if total_inserted == 0:
+            sys.exit(2 if not res.get("active_channels") else 1)
+        return
 
     conn = DuckDBClient(db_path)
     cycle = 1
@@ -778,8 +844,8 @@ def parse_args():
     )
     parser.add_argument(
         "--duration-minutes",
-        type=int,
-        default=0,
+        type=float,
+        default=0.0,
         help="Run duration in minutes for timed cloud runs (default: 0 = manual/infinite)",
     )
     parser.add_argument(
@@ -848,6 +914,13 @@ def parse_args():
         default=10,
         help="Abort with exit code 2 after N consecutive failed/empty cycles (default: 10)",
     )
+    parser.add_argument(
+        "--transport",
+        type=str,
+        choices=["ws", "rest"],
+        default="ws",
+        help="Data transport mode: ws (wss://cosmic.trade/v1/public/stream) or legacy rest (default: ws)",
+    )
     return parser.parse_args()
 
 
@@ -870,4 +943,5 @@ if __name__ == "__main__":
         save_json=not args.no_json,
         shift_label=args.shift_label,
         max_consecutive_failures=args.max_consecutive_failures,
+        transport=args.transport,
     )

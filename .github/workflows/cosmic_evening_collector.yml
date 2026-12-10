@@ -38,20 +38,26 @@ jobs:
       - name: Set up Python Environment
         run: uv sync
 
-      - name: Pre-Flight Cosmic API Health Check
+      - name: Pre-Flight Cosmic WebSocket Health Check
         run: |
           uv run python -c "
-          import sys, urllib.error, urllib.request
-          url = 'https://cosmic.trade/api/v1/options/chain?underlying=BTC'
-          req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0', 'Origin': 'https://cosmic.trade'})
+          import asyncio, json, sys
+          import websockets
+
+          async def check():
+              url = 'wss://cosmic.trade/v1/public/stream'
+              async with websockets.connect(url, origin='https://cosmic.trade', open_timeout=10) as ws:
+                  raw = await asyncio.wait_for(ws.recv(), timeout=10)
+                  msg = json.loads(raw)
+                  if msg.get('method') != 'hello':
+                      raise RuntimeError(f'Unexpected handshake: {msg}')
+                  limits = msg.get('params', {}).get('limits', {})
+                  print(f\"[+] Cosmic WS reachable: hello connId={msg.get('params', {}).get('connId')} maxChannels={limits.get('maxChannels')}\")
+
           try:
-              with urllib.request.urlopen(req, timeout=10) as resp:
-                  print(f'[+] Cosmic API reachable: HTTP {resp.status}')
-          except urllib.error.HTTPError as e:
-              print(f'[!] Pre-flight abort: Cosmic API returned HTTP {e.code} ({e.reason})')
-              sys.exit(2)
+              asyncio.run(check())
           except Exception as e:
-              print(f'[!] Pre-flight abort: Cosmic API unreachable ({e})')
+              print(f'[!] Pre-flight abort: Cosmic WS unreachable ({e})')
               sys.exit(2)
           "
 
@@ -59,8 +65,9 @@ jobs:
         env:
           SHIFT_NAME: ${{ github.event.inputs.shift_name || inputs.shift_name || 'manual' }}
         run: |
-          echo "[+] Starting Cosmic Option Chain Collector | shift='$SHIFT_NAME' | duration=${{ inputs.duration_minutes }}m"
+          echo "[+] Starting Cosmic Option Chain Collector (WS) | shift='$SHIFT_NAME' | duration=${{ inputs.duration_minutes }}m"
           uv run python fetch_option_chain.py \
+            --transport ws \
             --underlying "${{ inputs.underlying }}" \
             --duration-minutes "${{ inputs.duration_minutes }}" \
             --shift-label "$SHIFT_NAME" \
